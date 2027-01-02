@@ -10,10 +10,10 @@ import time
 from loggers import get_logger
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 import shutil
 import tempfile
-from utils.paths.path_utils import is_appledouble_metadata
+from utils.paths.path_utils import is_appledouble_metadata, names_own_place
 from hub.utils.hf_errors import modelscope_missing
 from . import auth_safe
 
@@ -110,7 +110,12 @@ def _stdlib_proxy_for_url(url: str) -> Optional[str]:
 
 
 def hf_proxy_for_endpoint(endpoint: Optional[str] = None) -> Optional[str]:
+    from urllib.request import getproxies
+
     url = endpoint or hf_endpoint_url()
+    # Without a proxy requests has the same answer, and loads four native files for it.
+    if not getproxies():
+        return None
     try:
         from requests.utils import get_environ_proxies, select_proxy
         return select_proxy(url, get_environ_proxies(url))
@@ -344,7 +349,9 @@ _OFFLINE_CONSTANTS = (
 )
 
 
-_hub_offline_scope: "ContextVar[Optional[bool]]" = ContextVar("hub_offline_scope", default = None)
+_hub_offline_scope: "ContextVar[Union[bool, Callable[[], bool], None]]" = ContextVar(
+    "hub_offline_scope", default = None
+)
 _offline_switch_users = 0
 
 
@@ -353,7 +360,7 @@ class _OfflineSwitch:
         self.constant = constant
 
     def __bool__(self) -> bool:
-        scoped = _hub_offline_scope.get()
+        scoped = hub_offline_scope()
         if scoped is None:
             scoped = _force_offline_depth > 0
         return scoped or bool(self.constant)
@@ -398,12 +405,13 @@ def _release_offline_switch() -> None:
 
 
 def hub_offline_scope() -> Optional[bool]:
-    return _hub_offline_scope.get()
+    scoped = _hub_offline_scope.get()
+    return scoped() if callable(scoped) else scoped
 
 
 @contextmanager
-def hub_scope(offline: bool):
-    """The user's offline mode still wins over offline=False."""
+def hub_scope(offline: Union[bool, Callable[[], bool]]):
+    """The user's offline mode still wins over offline=False; a callable can go offline midway."""
     with _force_offline_lock:
         _use_offline_switch(import_all = False)
     token = _hub_offline_scope.set(offline)
@@ -584,22 +592,31 @@ def cached_st_source(model_name: str) -> Optional[tuple]:
     for candidate in st_repo_id_candidates(model_name):
         # Exact only: alias lookup could pair a snapshot with the wrong repo id.
         snapshot = hf_cache_snapshot_dir_for_repo(candidate)
-        if snapshot is None:
-            continue
-        try:
-            if not any(is_st_weight_name(p.name) and p.is_file() for p in snapshot.rglob("*")):
-                continue
-        except OSError:
-            continue
-        # An alias lookup could validate another cache root's copy, not the one loaded.
-        if snapshot_is_loadable(snapshot, candidate):
+        if snapshot is None or not _is_loadable_st_snapshot(snapshot, candidate):
+            from core.inference.model_cache_search import find_in_snapshots
+            from utils.security.file_security import is_scannable_cache_snapshot
+
+            # Security: a snapshot linked out of its cache would load without the pickle scan.
+            snapshot = find_in_snapshots(
+                candidate,
+                lambda root, repo = candidate: (
+                    root
+                    if is_scannable_cache_snapshot(root) and _is_loadable_st_snapshot(root, repo)
+                    else None
+                ),
+            )
+        if snapshot is not None:
             return (candidate, snapshot)
     return None
 
 
-def cached_st_repo(model_name: str) -> Optional[str]:
-    source = cached_st_source(model_name)
-    return source[0] if source else None
+def _is_loadable_st_snapshot(snapshot: Path, repo_id: str) -> bool:
+    try:
+        if not any(is_st_weight_name(p.name) and p.is_file() for p in snapshot.rglob("*")):
+            return False
+    except OSError:
+        return False
+    return snapshot_is_loadable(snapshot, repo_id)
 
 
 def snapshot_has_st_weights(model_name: str) -> bool:
@@ -683,7 +700,7 @@ def checkpoint_directory_is_complete(root: Path, weights = None) -> bool:
             if not isinstance(value, str) or "\\" in value:
                 continue
             relative = PurePosixPath(value or ".")
-            if relative.is_absolute() or ".." in relative.parts:
+            if names_own_place(value) or ".." in relative.parts:
                 continue
             module_root = root.joinpath(*relative.parts)
             # sentence-transformers before 6 saves no Normalize files, so its folder may be absent.

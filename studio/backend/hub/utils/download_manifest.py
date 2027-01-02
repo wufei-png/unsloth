@@ -13,7 +13,7 @@ import stat
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Optional, Sequence
@@ -79,6 +79,8 @@ class Manifest:
     version: int = _LEGACY_MANIFEST_VERSION
     commit_hash: Optional[str] = None
     metadata_derived: bool = False
+    # Files of the revisions this download replaces, by commit, oldest first.
+    older_copies: dict[str, tuple[ExpectedFile, ...]] = field(default_factory = dict, hash = False)
 
 
 class VariantState:
@@ -181,6 +183,23 @@ def _read_state_payload(path: Path) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
+def _names_tagged_build(payload: Optional[dict]) -> bool:
+    from utils.gguf_names import in_tagged_quant_folder, is_mmproj_filename, is_mtp_drafter_path
+
+    variant, files = (payload or {}).get("variant"), (payload or {}).get("expected_files")
+    if not isinstance(variant, str) or "/" in variant or not isinstance(files, list):
+        return False
+    paths = (file.get("path") for file in files if isinstance(file, dict))
+    return any(
+        isinstance(path, str)
+        and in_tagged_quant_folder(path)
+        # A plain build may use the projector or drafter of a tagged folder.
+        and not is_mmproj_filename(path)
+        and not is_mtp_drafter_path(path)
+        for path in paths
+    )
+
+
 def _manifest_from_payload(
     data: Optional[dict], repo_type: RepoType, repo_id: str
 ) -> Optional[Manifest]:
@@ -206,7 +225,28 @@ def _manifest_from_payload(
             or payload_repo_id.casefold() != repo_id.casefold()
         ):
             return None
-    raw_files = data.get("expected_files")
+    expected = _payload_expected_files(data.get("expected_files"))
+    if expected is None:
+        return None
+    transport = data.get("transport")
+    commit_hash = normalized_commit_hash(data.get("commit_hash"))
+    metadata_derived = bool(has_metadata_attestation and commit_hash is not None)
+    return Manifest(
+        repo_type = repo_type,
+        repo_id = payload_repo_id or repo_id,
+        variant = raw_variant if raw_variant else None,
+        started_at = str(data.get("started_at", "")),
+        expected_files = expected,
+        transport = transport if transport in ("http", "xet") else None,
+        hub_cache = _payload_cache_path(data.get("hub_cache")),
+        version = version,
+        commit_hash = commit_hash if metadata_derived else None,
+        metadata_derived = metadata_derived,
+        older_copies = _payload_older_copies(data.get("older_copies")),
+    )
+
+
+def _payload_expected_files(raw_files: object) -> Optional[tuple[ExpectedFile, ...]]:
     if not isinstance(raw_files, list):
         return None
     expected: list[ExpectedFile] = []
@@ -231,21 +271,25 @@ def _manifest_from_payload(
                 sha256 = sha256 if isinstance(sha256, str) and sha256 else None,
             )
         )
-    transport = data.get("transport")
-    commit_hash = normalized_commit_hash(data.get("commit_hash"))
-    metadata_derived = bool(has_metadata_attestation and commit_hash is not None)
-    return Manifest(
-        repo_type = repo_type,
-        repo_id = payload_repo_id or repo_id,
-        variant = raw_variant if raw_variant else None,
-        started_at = str(data.get("started_at", "")),
-        expected_files = tuple(expected),
-        transport = transport if transport in ("http", "xet") else None,
-        hub_cache = _payload_cache_path(data.get("hub_cache")),
-        version = version,
-        commit_hash = commit_hash if metadata_derived else None,
-        metadata_derived = metadata_derived,
-    )
+    return tuple(expected)
+
+
+def _payload_older_copies(raw: object) -> dict[str, tuple[ExpectedFile, ...]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        commit: files
+        for commit, raw_files in raw.items()
+        if normalized_commit_hash(commit) == commit
+        and (files := _payload_expected_files(raw_files))
+    }
+
+
+def _expected_files_payload(files: Iterable[ExpectedFile]) -> list[dict]:
+    return [
+        {"path": f.path, "size": int(f.size), **({"sha256": f.sha256} if f.sha256 else {})}
+        for f in files
+    ]
 
 
 def _legacy_state_applies(
@@ -448,6 +492,7 @@ def write_manifest(
     hub_cache: Optional[str | Path] = None,
     commit_hash: Optional[str] = None,
     metadata_derived: bool = False,
+    older_copies: Optional[dict[str, tuple[ExpectedFile, ...]]] = None,
     _schema_version: int = _LEGACY_MANIFEST_VERSION,
 ) -> bool:
     """Best-effort: callers must not treat False (write failure) as fatal."""
@@ -471,20 +516,36 @@ def write_manifest(
         "repo_id": repo_id,
         "variant": variant,
         "started_at": datetime.now(timezone.utc).isoformat(),
-        "expected_files": [
-            {
-                "path": f.path,
-                "size": int(f.size),
-                **({"sha256": f.sha256} if f.sha256 else {}),
-            }
-            for f in expected_files
-        ],
+        "expected_files": _expected_files_payload(expected_files),
         "transport": transport,
         "hub_cache": recorded_hub_cache,
         "commit_hash": normalized_commit if metadata_attestation else None,
         "metadata_derived": metadata_attestation,
+        "older_copies": {
+            commit: _expected_files_payload(files) for commit, files in (older_copies or {}).items()
+        },
     }
+    if _names_tagged_build(payload):
+        # The repo has no plain build, so the bare name meant this one.
+        payload["tagged_build"] = True
     return _atomic_write_json(path, payload)
+
+
+def older_copies_for_update(
+    repo_id: str, variant: str, commit_hash: Optional[str], repo_dir: Path
+) -> dict[str, tuple[ExpectedFile, ...]]:
+    """Call before overwriting a manifest, to keep the file lists of the copies still on disk."""
+    previous = read_manifest("model", repo_id, variant, hub_cache = repo_dir.parent)
+    if previous is None:
+        return {}
+    copies = dict(previous.older_copies)
+    if previous.commit_hash:
+        copies[previous.commit_hash] = previous.expected_files
+    return {
+        commit: files
+        for commit, files in copies.items()
+        if commit != commit_hash and (repo_dir / "snapshots" / commit).is_dir()
+    }
 
 
 def normalized_commit_hash(value: Optional[str]) -> Optional[str]:
@@ -520,7 +581,8 @@ def read_manifest(
     if path is None:
         return None
     data = _read_state_payload(path)
-    if data is None:
+    # Older versions filed Q4_K_M-Paired under Q4_K_M; such a record does not describe Q4_K_M.
+    if data is None or (_names_tagged_build(data) and not data.get("tagged_build")):
         return None
     payload_identity = _state_payload_identity(data)
     if payload_identity is None or not _state_payload_identity_matches_entry(path, data, repo_type):
@@ -1338,6 +1400,8 @@ def _state_file_records(
     except OSError:
         return ()
     payload = _read_state_payload(entry)
+    if not fail_closed and _names_tagged_build(payload):
+        return ()
     lower_stem, separator = stem.lower(), "--variant--"
     matches: list[tuple[tuple[RepoType, str], str]] = []
     offset = lower_stem.find(separator)
@@ -1573,6 +1637,8 @@ def _iter_variant_state_files(
             fallback = stem[len(prefix) :]
             if fallback:
                 payload = _read_state_payload(entry)
+                if not cancel_markers and _names_tagged_build(payload):
+                    continue
                 payload_identity = _state_payload_identity(payload)
                 variant_payload = payload
                 if payload_identity is not None:

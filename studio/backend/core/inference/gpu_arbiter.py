@@ -279,6 +279,12 @@ def _release_idle_restyle_server() -> None:
         raise RestyleRunningError()
 
 
+def _end_kernels_beside_download() -> None:
+    prebuild = sys.modules.get("core.inference.diffusion_vae_prebuild")
+    if prebuild is not None:
+        prebuild.end_beside_download()
+
+
 def _release_idle_decision_worker() -> None:
     module = sys.modules.get("core.systemone.laya_runtime")
     if module is None:
@@ -372,10 +378,12 @@ def refuse_replacing_media(
     """``requested``: model paths the image or video load reads, never a display label."""
     if owner not in (DIFFUSION, VIDEO):
         return []
+    from core.inference.diffusion_families import canonical_base
     from core.inference.model_ids import hf_cache_repo_id
 
     def aliases(name: Optional[str]) -> set:
-        return {alias for alias in (name, hf_cache_repo_id(name) if name else None) if alias}
+        known = [alias for alias in (name, hf_cache_repo_id(name) if name else None) if alias]
+        return {*known, *(canonical_base(alias) for alias in known)}
 
     names = {alias for name in requested for alias in aliases(name)}
     try:
@@ -623,6 +631,12 @@ def require_no_foreign_generations(
         raise exc.as_http_exception(path) from exc
 
 
+def wait_for_late_release() -> None:
+    late_release = sys.modules.get("core.inference.late_release")
+    if late_release is not None:
+        late_release.wait()
+
+
 def acquire_for_request(
     owner: str,
     register = None,
@@ -659,6 +673,8 @@ def acquire_for(
     from utils.account_context import current_account_id
 
     acting = account_id or current_account_id()
+    # Outside _lock: a late holder may need it; coreside must see the freed VRAM.
+    wait_for_late_release()
     # A mask call arriving before register returns must stay off the card.
     handover = owner != DIFFUSION or register is not None or replacing
     with _lock, _handover_fence() if handover else nullcontext():
@@ -720,6 +736,7 @@ def acquire_for(
                 note_evictions(unloading, sink)
                 _drop_resident(name)
         _release_idle_restyle_server()
+        _end_kernels_beside_download()
         if owner != VIDEO and not (coreside and VIDEO in _residents):
             _release_idle_video_servers(f"GPU acquired for {owner}")
         if owner != DECISIONS and (register is not None or replacing) and policy == "off":
@@ -770,7 +787,8 @@ def acquire_for(
         # A raising registration loaded nothing and must not take residency.
         if claims:
             _prior_account, _owner_account = _owner_account, acting
-        return result
+    wait_for_late_release()
+    return result
 
 
 def would_evict(

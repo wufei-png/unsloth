@@ -146,10 +146,10 @@ test("the picker offers only confirmed checkpoints from a mixed SDXL repo", asyn
     assert.equal(params.get("repo_id"), "acme/mixed");
     const filename = params.get("filename")!;
     calls.push(filename);
-    return Response.json(filename === "model.safetensors");
+    return Response.json(filename === "model.safetensors" ? "images" : null);
   });
   const read = () => confirmedSdxlCheckpoints("acme/mixed", info, undefined, new AbortController().signal);
-  const expected = [info.imageCheckpointCandidates[2]];
+  const expected = [{ ...info.imageCheckpointCandidates[2], page: "images" }];
   assert.deepEqual(await read(), expected);
   assert.deepEqual(await read(), expected);
   assert.deepEqual(calls.sort(), [...names].sort());
@@ -174,4 +174,170 @@ test("confirmed SDXL checkpoints survive a reload for offline reopening", async 
   assert.deepEqual(rememberedSdxlCheckpoints("comfy-org/flux-2-klein-4b"), nested);
   window.localStorage.setItem("unsloth.hub.sdxlCheckpoints", JSON.stringify({ "acme/x": [{ filename: "../a.safetensors" }, { filename: "a/../../b.safetensors" }] }));
   assert.deepEqual(rememberedSdxlCheckpoints("acme/x"), []);
+});
+
+test("an untagged repository reads the headers of its model files only, and no more than 40", async (t) => {
+  const { confirmedSdxlCheckpoints, headersToRead } = await import("../src/features/hub/lib/sdxl-checkpoints.ts");
+  const { installLocalStorageFake } = await import("./helpers/kit.ts");
+  installLocalStorageFake();
+  const listed = (files: [string, number | null][]) => ({
+    totalBytes: null, weightsBytes: null,
+    imageCheckpointCandidates: files.map(([filename, bytes]) => ({ filename, bytes })),
+  });
+  const info = listed([
+    ["split_files/diffusion_models/z_image_turbo_bf16.safetensors", 12e9],
+    ["split_files/diffusion_models/unknown_size.safetensors", null],
+    ["split_files/text_encoders/qwen_3_4b.safetensors", 8e9],
+    ["split_files/vae/ae.safetensors", 2e9],
+    ["split_files/loras/distill_patch_lora.safetensors", 2e9],
+    ["small.safetensors", 3e8],
+  ]);
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    calls.push(new URL(String(input), "http://localhost").searchParams.get("filename")!);
+    return Response.json(calls.at(-1)!.includes("z_image") ? "images" : null);
+  });
+  const found = await confirmedSdxlCheckpoints("acme/packed", info, undefined, new AbortController().signal, true);
+  assert.deepEqual(calls, info.imageCheckpointCandidates.slice(0, 2).map((file) => file.filename));
+  assert.deepEqual(found, [{ ...info.imageCheckpointCandidates[0], page: "images" }]);
+
+  const many = listed([
+    ...Array.from({ length: 60 }, (_, i): [string, number] => [`Other/part_${i}.safetensors`, 5e9]),
+    ["base.safetensors", 5e9],
+    ["diffusion_models/last.safetensors", 5e9],
+  ]);
+  assert.equal(headersToRead(many, true).length, 40);
+  assert.deepEqual(headersToRead(many, true).slice(0, 2).map((file) => file.filename), ["diffusion_models/last.safetensors", "base.safetensors"]);
+  assert.equal(headersToRead(many, false).length, 62);
+  calls.length = 0;
+  assert.deepEqual(
+    await confirmedSdxlCheckpoints("acme/other", many, undefined, new AbortController().signal, true), [],
+  );
+  assert.equal(calls.length, 12);
+  assert.deepEqual(
+    await confirmedSdxlCheckpoints("acme/other", many, undefined, new AbortController().signal, true), [],
+  );
+  assert.equal(calls.length, 12);
+
+  const wan = listed([
+    ...Array.from({ length: 20 }, (_, i): [string, number] => [`split_files/diffusion_models/wan2.1_i2v_${i}.safetensors`, 5e9]),
+    ["split_files/diffusion_models/wan2.1_t2v_14B.safetensors", 5e9],
+    ["TI2V/Wan2_2-TI2V-5B.safetensors", 5e9],
+  ]);
+  assert.deepEqual(headersToRead(wan, true).slice(0, 2).map((file) => file.filename),
+    ["split_files/diffusion_models/wan2.1_t2v_14B.safetensors", "TI2V/Wan2_2-TI2V-5B.safetensors"]);
+
+  const mixed = listed(["a_video", "b_image", "c_video"].map((n): [string, number] => [`${n}.safetensors`, 5e9]));
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) =>
+    Response.json(String(input).includes("video.safetensors") ? "video" : "images"));
+  const pick = async (untagged: boolean, wanted?: "images" | "video") =>
+    (await confirmedSdxlCheckpoints("acme/mixed-pages", mixed, undefined, new AbortController().signal, untagged, wanted))
+      .map((file) => file.filename[0]).join("");
+  assert.deepEqual([await pick(true), await pick(true, "video"), await pick(false, "images")], ["ac", "ac", "b"]);
+});
+
+test("partial abort or Hub errors never exceed 12 untagged misses and stay retryable", async (t) => {
+  const { confirmedCheckComplete, confirmedSdxlCheckpoints } = await import("../src/features/hub/lib/sdxl-checkpoints.ts");
+  const many = {
+    totalBytes: null,
+    weightsBytes: null,
+    imageCheckpointCandidates: Array.from({ length: 20 }, (_, i) => ({
+      filename: `part_${i}.safetensors`,
+      bytes: 5e9,
+    })),
+  };
+  let seen = 0;
+  const firstAbort = new AbortController();
+  t.mock.method(globalThis, "fetch", async () => {
+    seen++;
+    if (seen === 2) firstAbort.abort();
+    if (seen > 2) return new Response(null, { status: 502 });
+    return Response.json(null);
+  });
+  assert.deepEqual(await confirmedSdxlCheckpoints("acme/partial", many, undefined, firstAbort.signal, true), []);
+  assert.equal(confirmedCheckComplete(many), false);
+
+  let secondSeen = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    secondSeen++;
+    return Response.json(null);
+  });
+  assert.deepEqual(await confirmedSdxlCheckpoints("acme/partial", many, undefined, new AbortController().signal, true), []);
+  assert.equal(secondSeen, 10);
+  assert.equal(confirmedCheckComplete(many), true);
+
+  const refusing = {
+    totalBytes: null,
+    weightsBytes: null,
+    imageCheckpointCandidates: Array.from({ length: 20 }, (_, i) => ({
+      filename: `refused_${i}.safetensors`,
+      bytes: 5e9,
+    })),
+  };
+  let refusedCalls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    refusedCalls++;
+    return new Response(null, { status: 502 });
+  });
+  assert.deepEqual(await confirmedSdxlCheckpoints("acme/refused", refusing, undefined, new AbortController().signal, true), []);
+  assert.equal(refusedCalls, 12);
+  assert.equal(confirmedCheckComplete(refusing), false);
+});
+
+test("remembered checkpoints do not survive a changed repository revision", async (t) => {
+  const {
+    forgetSdxlCheckpoints,
+    rememberedSdxlCheckpoints,
+    rememberSdxlCheckpoints,
+  } = await import("../src/features/hub/lib/sdxl-checkpoints.ts");
+  const { installLocalStorageFake } = await import("./helpers/kit.ts");
+  installLocalStorageFake();
+  const files = [{ filename: "split_files/diffusion_models/model.safetensors", bytes: 4e9 }];
+  rememberSdxlCheckpoints("acme/packed", files, "rev-1");
+  assert.deepEqual(rememberedSdxlCheckpoints("acme/packed", "rev-1"), files);
+  assert.equal(rememberedSdxlCheckpoints("acme/packed", "rev-2"), undefined);
+  assert.deepEqual(rememberedSdxlCheckpoints("acme/packed"), files);
+
+  forgetSdxlCheckpoints("acme/packed", "rev-1");
+  assert.deepEqual(rememberedSdxlCheckpoints("acme/packed", "rev-1"), files);
+  forgetSdxlCheckpoints("acme/packed", "rev-2");
+  assert.equal(rememberedSdxlCheckpoints("acme/packed"), undefined);
+
+  window.localStorage.setItem("unsloth.hub.sdxlCheckpoints", JSON.stringify({ "acme/legacy": files }));
+  assert.deepEqual(rememberedSdxlCheckpoints("acme/legacy"), files);
+  assert.equal(rememberedSdxlCheckpoints("acme/legacy", "rev-1"), undefined);
+
+  let rev = "rev-1";
+  let hasConfig = false;
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      sha: rev,
+      siblings: hasConfig
+        ? [{ rfilename: "config.json", size: 10 }]
+        : [{ rfilename: "model.safetensors", size: 4e9 }],
+    }),
+  );
+  const first = await fetchModelSize("acme/rev-check");
+  assert.equal(first?.revision, "rev-1");
+  assert.equal(first?.imageCheckpointCandidates?.length, 1);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  rev = "rev-2";
+  hasConfig = true;
+  const second = await fetchModelSize("acme/rev-check", undefined, undefined, "rev-2");
+  assert.equal(second?.revision, "rev-2");
+  assert.equal(second?.imageCheckpointCandidates, undefined);
+  assert.equal(fetchMock.mock.callCount(), 2);
+
+  const broken = {
+    getItem: () => null,
+    setItem: () => { throw new Error("quota"); },
+    removeItem: () => {},
+    clear: () => {},
+    key: () => null,
+    length: 0,
+  };
+  Object.defineProperty(window, "localStorage", { value: broken, configurable: true });
+  rememberSdxlCheckpoints("acme/quota", files, "rev-q");
+  assert.deepEqual(rememberedSdxlCheckpoints("acme/quota", "rev-q"), files);
+  assert.equal(rememberedSdxlCheckpoints("acme/quota", "rev-other"), undefined);
 });

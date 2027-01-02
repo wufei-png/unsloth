@@ -32,6 +32,7 @@ PROFILES = {
     "left_gb10": H.PROFILES["gb10_linux"],
 }
 QWEN4, IQ3 = "qwen4_35b_a3b_q4kxl", "qwen4_35b_a3b_iq3xxs"
+KEEP_512 = {L._QWEN4_UBATCH_ENV: "0"}
 MODELS = {
     "left": (
         QWEN4,
@@ -57,13 +58,16 @@ def plans(tmp_path_factory):
     H.needs_fork()
     return H.plan_variants(
         tmp_path_factory.mktemp("commit_left"),
-        [(CELLS, {}, RELEASE), (CELLS, {SWITCH: "0"}, RELEASE)],
+        [(CELLS, KEEP_512, RELEASE), (CELLS, {SWITCH: "0", **KEEP_512}, RELEASE)],
         PROFILES,
     )
 
 
 def _split(row):
-    argv = L._argv_without_run_values(row[0]["argv"], ("-c", "--fit-target"))[1:]
+    # With a longer context Windows has room for fewer saved states (test_saved_states_in_shared_memory.py).
+    argv = L._argv_without_run_values(row[0]["argv"], ("-c", "--fit-target", "--ctx-checkpoints"))[
+        1:
+    ]
     target = H.flag(row[2], "--fit-target")
     return int(H.flag(row[2], "-c")), int(float(target or 0)), argv
 
@@ -115,3 +119,12 @@ def test_what_is_missing(monkeypatch, ram, commit, env, want):
     assert short(((0, 1), (1, 1))) == short(vulkan = True) == short(()) == 0
     monkeypatch.setattr(B, "_integrated_cuda_gpu_ids", staticmethod(lambda: set()))
     assert short() == 0, "a discrete card keeps its own rule"
+
+
+def test_without_pytorch_the_plans_are_skipped_and_not_wrong(monkeypatch):
+    monkeypatch.setattr(H.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(pytest.skip.Exception, match = "PyTorch"):
+        H.needs_torch_for_shared_memory([SPARK])
+    H.needs_torch_for_shared_memory([{"avail_mib": 1}])
+    monkeypatch.setattr(H, "__name__", "__main__")
+    H.needs_torch_for_shared_memory([SPARK])

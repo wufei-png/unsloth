@@ -8,9 +8,9 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from heapq import nsmallest
-from itertools import zip_longest
+from itertools import chain, zip_longest
 
-from core.inference.turn_record import _HEADING, _MORE, _URL, _blocks, _headed, _words
+from core.inference.turn_record import _HEADING, _MORE, _TOKEN, _URL, _blocks, _headed, _words
 
 MAX_CHARS = 2000
 SHARE = 0.25
@@ -30,23 +30,30 @@ _ASKING = frozenset(
 )
 
 
-def _terms(text: str) -> list[str]:
-    from core.inference.instruction_pin import _FUNCTION_WORDS
+class _Terms(dict):
+    """The terms of a token, worked out once for a page."""
 
-    terms = []
-    for word, _, _ in _words(text):
-        if word in _FUNCTION_WORDS or word in _ASKING:
-            continue
-        ending = next((e for e in _ENDINGS if len(word) > len(e) + 3 and word.endswith(e)), "")
-        terms.append(word[: len(word) - len(ending)])
-    return terms
+    def __missing__(self, token: str) -> list[str]:
+        from core.inference.instruction_pin import _FUNCTION_WORDS
+
+        self[token] = terms = []
+        for word, _, _ in _words(token):
+            if word in _FUNCTION_WORDS or word in _ASKING:
+                continue
+            ending = next((e for e in _ENDINGS if len(word) > len(e) + 3 and word.endswith(e)), "")
+            terms.append(word[: len(word) - len(ending)])
+        return terms
+
+    def of(self, text: str) -> list[str]:
+        return list(chain.from_iterable(map(self.__getitem__, _TOKEN.findall(text))))
 
 
 def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]]]:
     """Per item, best first: (offset, heading, text) not wholly before begin that say more than the earlier ones."""
     request = _URL.sub(" ", request)[:_REQUEST_CHARS]
-    asked = [_terms(part) for part in _ITEMS.split(request)][:_MAX_ITEMS]
-    asked = [item for item in ([_terms(request)] if len(asked) < 2 else asked) if item]
+    terms_of = _Terms().of
+    asked = [terms_of(part) for part in _ITEMS.split(request)][:_MAX_ITEMS]
+    asked = [item for item in ([terms_of(request)] if len(asked) < 2 else asked) if item]
     if not asked:
         return []
     words = frozenset(term for item in asked for term in item)
@@ -59,8 +66,8 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
         if passage in seen or (offset >= begin and passage.strip() in leads):
             continue
         seen.add(passage)
-        own = _terms(passage)
-        found = Counter(term for term in (*_terms(lead), *own) if term in words)
+        own = terms_of(passage)
+        found = Counter(term for term in (*terms_of(lead), *own) if term in words)
         close = pairs & set(zip(own, own[1:]))
         passages.append(((offset, lead, passage), len(own), found, close))
     held = Counter(term for _, _, found, _ in passages for term in found)
@@ -149,3 +156,61 @@ def told(
 def _label(lead: str, passage: str) -> str:
     name = (lead or passage.lstrip().split("\n", 1)[0]).lstrip("# ").rstrip()
     return name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS].rstrip() + "..."
+
+
+def _under(text: str, start: int, end: int, room: int) -> int:
+    """Where the lines indented under text[start:end] end: a function's body, the parts of a setting."""
+    first = text[start:end]
+    indent = len(first) - len(first.lstrip())
+    at = end
+    while at < len(text):
+        stop = text.find("\n", at + 1)
+        stop = len(text) if stop < 0 else stop
+        line = text[at + 1 : stop]
+        if stop - start > room or (line.strip() and len(line) - len(line.lstrip()) <= indent):
+            break
+        at = stop
+        end = at if line.strip() else end
+    return end
+
+
+def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) -> str:
+    """Lines of the hidden text, numbered from first, that hold a word or word pair of the request the shown text lacks."""
+    if chars < _LEAST_CHARS or len(hidden) > _SCAN_CHARS:
+        return ""
+    terms_of = _Terms().of
+
+    def held(text: str) -> set:
+        # Line by line, or the end of one and the start of the next read as a pair.
+        lines = [terms_of(line) for line in text.split("\n")]
+        return {word for line in lines for word in line}.union(
+            pair for line in lines for pair in zip(line, line[1:])
+        )
+
+    request = _URL.sub(" ", request)[:_REQUEST_CHARS]
+    new = held(request) - held(shown)
+    if not new:
+        return ""
+
+    def tells(text: str) -> bool:
+        return not new.isdisjoint(held(text))
+
+    # Only ## and deeper: a single # is mostly a comment in code.
+    columns = [
+        [place for place in column if tells(place[2])]
+        or [place for place in column if place[1].startswith("##") and tells(place[1])]
+        for column in _best(hidden, 0, request)
+    ]
+    quotes = _joined(hidden, _picked(hidden, columns, chars))
+    left = chars - sum(len(quote) + 20 for _, quote in quotes)
+    lines, seen = [], 0
+    for at, quote in quotes:
+        if at < seen:
+            continue
+        start, seen = at, at + len(_headed(quote)[1])
+        if hidden.startswith(quote, at):
+            seen = _under(hidden, at, seen, len(quote) + left)
+            left -= seen - at - len(quote)
+            quote = hidden[start:seen]
+        lines.append(f"[line {first + hidden.count(chr(10), 0, at)}] {quote}")
+    return "\n".join(lines)

@@ -65,6 +65,7 @@ import {
 import { Tick02Icon } from "@/lib/tick-icon";
 import {
   type ReactElement,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -74,6 +75,7 @@ import {
 import { toast } from "sonner";
 import {
   type PromptEntry,
+  type PromptKind,
   type PromptListEntry,
   bulkSavePromptEntries,
   bulkSavePromptLists,
@@ -93,6 +95,7 @@ import {
 } from "../utils/chat-history-storage";
 import { listChatProjects, notifyChatHistoryUpdated } from "../api/chat-api";
 import { zipEntryPaths } from "../utils/export-file-names";
+import { zipFiles } from "../utils/zip-files";
 import { resolveChatInstructions, toolResultModelText } from "../api/chat-adapter";
 import { toolCallReplayArguments } from "../tool-call-arguments";
 import { codexLocalToolRoundId, startsNewCodexToolRound } from "../codex-reasoning";
@@ -110,25 +113,28 @@ import {
   createConversationMarkdownBuilder,
   createConversationMarkdownExporter,
 } from "../utils/conversation-markdown-export";
-import { COMBINED_CSV_HEADER, csvDocument, csvEscape, CSV_MIME, PROMPT_LISTS_CSV_HEADER } from "../utils/csv-export";
+import { COMBINED_CSV_HEADER, csvDocument, csvEscape, CSV_MIME, PROMPT_LIST_CSV_HEADER, PROMPT_LISTS_CSV_HEADER, PROMPTS_CSV_HEADER } from "../utils/csv-export";
 import { parseCsv } from "../utils/csv-parse";
 import {
   canMergeConversationExport,
   conversationJsonlBody,
   exportFormatIncludesSiblings,
   ndjsonBody,
-  type ConversationJsonlLayout,
 } from "../utils/ndjson";
+import { runWithConcurrency } from "../utils/run-with-concurrency";
 import { savedBranchHead } from "../utils/branch-head";
 import { orderByParentChain } from "../utils/message-order";
 import { liveThreadBranch } from "../utils/live-thread-head";
 import { unwrapPastedTextContent } from "../utils/pasted-text.ts";
+import { trainingToolPart } from "../utils/training-tool-part";
+import { unfinishedAnswersNote, withoutUnfinishedAnswers } from "../utils/unfinished-answers";
 import {
   CONVERSATION_MARKDOWN_MIME_TYPE,
   buildConversationMarkdown,
   contentBlocksToMarkdownBlocks,
   renderConversationBlocks,
 } from "../utils/conversation-markdown";
+import { numberedSourceMarks, withoutSourceMarks } from "@/components/assistant-ui/citation-refs";
 import {
   CONVERSATION_HTML_MIME_TYPE,
   CONVERSATION_PDF_MIME_TYPE,
@@ -140,8 +146,12 @@ import {
 } from "../utils/conversation-html";
 import { renderConversationPdf } from "../api/chat-export-api";
 import { planChatItemSources } from "../utils/project-source-plan";
+import { withoutProjectPassages } from "../utils/reply-source-markdown";
 import { stripSearchImageTokens } from "../search-images/search-images.ts";
-import { saveMarkdownAsProjectSource } from "@/features/rag/api/save-markdown-source";
+import {
+  filesOutsideProject,
+  saveMarkdownAsProjectSource,
+} from "@/features/rag/api/save-markdown-source";
 
 const promptHaystack = createHaystackCache((entry: PromptEntry) => [entry.name, entry.text]);
 const listHaystack = createHaystackCache((entry: PromptListEntry) => [entry.name, ...entry.items]);
@@ -176,7 +186,7 @@ function exportPromptJsonl(entry: PromptEntry): Promise<void> {
 
 function exportPromptCsv(entry: PromptEntry): Promise<void> {
   return downloadBlob(
-    csvDocument(["name,text", `${csvEscape(entry.name)},${csvEscape(entry.text)}`]),
+    csvDocument([PROMPTS_CSV_HEADER, `${csvEscape(entry.name)},${csvEscape(entry.text)}`]),
     `${sanitizeFilename(entry.name)}.csv`,
     CSV_MIME,
   );
@@ -189,7 +199,7 @@ function exportAllPromptsJsonl(entries: PromptEntry[]): Promise<void> {
 
 function exportAllPromptsCsv(entries: PromptEntry[]): Promise<void> {
   const rows = entries.map((e) => `${csvEscape(e.name)},${csvEscape(e.text)}`).join("\n");
-  return downloadBlob(csvDocument(["name,text", rows]), "prompts.csv", CSV_MIME);
+  return downloadBlob(csvDocument([PROMPTS_CSV_HEADER, rows]), "prompts.csv", CSV_MIME);
 }
 
 function exportListJsonl(entry: PromptListEntry): Promise<void> {
@@ -210,7 +220,7 @@ function exportListCsv(entry: PromptListEntry): Promise<void> {
     .map((text, i) => `${csvEscape(entry.name)},${i + 1},${csvEscape(text)}`)
     .join("\n");
   return downloadBlob(
-    csvDocument(["list_name,order,prompt_text", rows]),
+    csvDocument([PROMPT_LIST_CSV_HEADER, rows]),
     `${sanitizeFilename(entry.name)}.csv`,
     CSV_MIME,
   );
@@ -223,19 +233,21 @@ function exportAllListsCsv(entries: PromptListEntry[]): Promise<void> {
       e.items.map((text, i) => `${numbered ? `${n + 1},` : ""}${csvEscape(e.name)},${i + 1},${csvEscape(text)}`),
     )
     .join("\n");
-  const header = numbered ? PROMPT_LISTS_CSV_HEADER : "list_name,order,prompt_text";
+  const header = numbered ? PROMPT_LISTS_CSV_HEADER : PROMPT_LIST_CSV_HEADER;
   return downloadBlob(csvDocument([header, rows]), "prompt-lists.csv", CSV_MIME);
 }
 
-function contentBlocksToText(content: unknown): string {
-  if (typeof content === "string") return content;
+type RewriteText = (text: string) => string;
+
+function contentBlocksToText(content: unknown, rewrite: RewriteText = (text) => text): string {
+  if (typeof content === "string") return rewrite(content);
   if (!Array.isArray(content)) return JSON.stringify(content);
   const parts: string[] = [];
   for (const part of content) {
     if (!part || typeof part !== "object") continue;
       const p = part as Record<string, unknown>;
       if (p.type === "text" && typeof p.text === "string") {
-        parts.push(p.text);
+        parts.push(rewrite(p.text));
       } else if (p.type === "reasoning" || p.type === "thinking") {
         const thinkText =
           typeof p.thinking === "string"
@@ -244,7 +256,7 @@ function contentBlocksToText(content: unknown): string {
               ? p.text
               : "";
         if (thinkText) {
-          parts.push("[thinking]\n" + thinkText + "\n[/thinking]");
+          parts.push("[thinking]\n" + rewrite(thinkText) + "\n[/thinking]");
         }
       } else if (p.type === "tool-call") {
         // Export model-visible text so base64 images and card metadata stay out.
@@ -271,62 +283,123 @@ function contentBlocksToText(content: unknown): string {
 async function loadConversationMessages(
   threadId: string,
   options: {
+    stored?: StoredChat;
     emptyMessage?: string;
     includeSiblings?: boolean;
     includeInstructions?: boolean;
     liveBranch?: string[] | null;
     /** Training formats: a chat template must see user and assistant turns alternate. */
     alternating?: boolean;
+    /** Training formats: drops unfinished answers and adds up how many. */
+    leftOut?: LeftOut;
   } = {},
 ) {
   const {
     emptyMessage = "No messages in this conversation to export.",
     includeSiblings = true,
     includeInstructions = true,
-    liveBranch = liveThreadBranch(threadId),
+    stored,
+    liveBranch = stored ? stored.liveBranch : liveThreadBranch(threadId),
     alternating = false,
+    leftOut,
   } = options;
-  const [raw, instructions] = await Promise.all([
-    listStoredChatMessages(threadId),
-    includeInstructions ? chatInstructionsTurn(threadId) : [],
-  ]);
+  const [raw, instructions] = stored
+    ? [stored.raw, stored.instructions]
+    : await Promise.all([
+        listStoredChatMessages(threadId),
+        includeInstructions ? chatInstructionsTurn(threadId) : [],
+      ]);
   if (raw.length === 0) {
     toast.info(emptyMessage);
     return null;
   }
   // preserve DB order for legacy flat threads because parent-chain traversal would reverse it
   const hasParentIds = raw.some((m) => (m as { parentId?: unknown }).parentId != null);
-  const ordered = hasParentIds
+  let ordered = hasParentIds
     ? (orderByParentChain(raw, {
         includeSiblings,
         headId: branchHeadId(threadId, liveBranch, raw),
       }) as typeof raw)
     : raw;
+  if (leftOut) {
+    const { messages, unfinished } = withoutUnfinishedAnswers(ordered);
+    leftOut.unfinished += unfinished;
+    // Instructions alone are no conversation.
+    if (unfinished > 0 && !messages.some((m) => m.role === "assistant")) return [];
+    ordered = messages;
+  }
   // A character chat never sent the chat's instructions: its prompt was built from the cards.
   return characterChatTranscript(ordered, alternating) ?? [...instructions, ...ordered];
 }
 
+type LeftOut = { unfinished: number };
+
+type StoredChat = {
+  raw: MessageRecord[];
+  instructions: MessageRecord[];
+  thread: ThreadRecord | undefined;
+  liveBranch: string[] | null;
+};
+
+async function readStoredChat(threadId: string): Promise<StoredChat> {
+  const liveBranch = liveThreadBranch(threadId);
+  const [raw, { thread, turn }] = await Promise.all([
+    listStoredChatMessages(threadId),
+    chatInstructions(threadId),
+  ]);
+  return { raw, instructions: turn, thread, liveBranch };
+}
+
+const CHATS_READ_AHEAD = 5;
+
+/** Each chat is handed out on its turn, so files, toasts and errors keep their order. */
+function readAhead(threadIds: string[]): (threadId: string) => Promise<StoredChat> {
+  const reads = new Map<string, Promise<StoredChat>>();
+  let next = 0;
+  return (threadId) => {
+    while (next < threadIds.length && reads.size < CHATS_READ_AHEAD) {
+      const id = threadIds[next++];
+      const read = readStoredChat(id);
+      // A failed read counts when its chat is due, not before.
+      read.catch(() => undefined);
+      reads.set(id, read);
+    }
+    const read = reads.get(threadId) ?? readStoredChat(threadId);
+    reads.delete(threadId);
+    return read;
+  };
+}
+
 async function chatInstructionsTurn(threadId: string): Promise<MessageRecord[]> {
+  return (await chatInstructions(threadId)).turn;
+}
+
+async function chatInstructions(
+  threadId: string,
+): Promise<{ thread: ThreadRecord | undefined; turn: MessageRecord[] }> {
   // pending instruction edits are absent from storage even though the next reply already uses them
   await settleThreadScopedSettingsForCopy(threadId);
   const thread = await getStoredChatThread(threadId);
-  if (!thread) return [];
+  if (!thread) return { thread, turn: [] };
   const text = await resolveChatInstructions(
     threadId,
     thread.settings?.systemPrompt ?? threadScopedDefault("systemPrompt"),
     thread.settings?.systemVariables ?? threadScopedDefault("systemVariables"),
     async () => thread,
   );
-  if (!text) return [];
-  return [
-    {
-      id: `${threadId}-instructions`,
-      threadId,
-      role: "system",
-      content: [{ type: "text", text }],
-      createdAt: thread.createdAt,
-    },
-  ];
+  if (!text) return { thread, turn: [] };
+  return {
+    thread,
+    turn: [
+      {
+        id: `${threadId}-instructions`,
+        threadId,
+        role: "system",
+        content: [{ type: "text", text }],
+        createdAt: thread.createdAt,
+      },
+    ],
+  };
 }
 
 // use the visible stored turn because a generating reply is absent and the newest leaf may replace it
@@ -352,9 +425,12 @@ async function conversationBasename(threadId: string): Promise<string> {
 }
 
 // attachment content is separate from message content and must be flattened for export
-function messageToText(msg: { content: unknown; attachments?: unknown }): string {
+function messageToText(
+  msg: { role?: unknown; content: unknown; attachments?: unknown },
+  rewriteReply?: RewriteText,
+): string {
   const parts: string[] = [];
-  const main = contentBlocksToText(msg.content);
+  const main = contentBlocksToText(msg.content, msg.role === "assistant" ? rewriteReply : undefined);
   if (main) parts.push(main);
   if (Array.isArray(msg.attachments)) {
     for (const attachment of msg.attachments as Array<{ content?: unknown }>) {
@@ -369,11 +445,11 @@ function messageToText(msg: { content: unknown; attachments?: unknown }): string
 }
 
 function messageToMarkdown(
-  msg: { content: unknown; attachments?: unknown },
+  msg: { role?: unknown; content: unknown; attachments?: unknown },
   format: "markdown" | "html" | "pdf" = "markdown",
 ): string {
   const normalizeToolResult = toolResultModelText;
-  const blocks = contentBlocksToMarkdownBlocks(msg.content, normalizeToolResult);
+  const blocks = contentBlocksToMarkdownBlocks(msg.content, normalizeToolResult, msg.role);
   if (Array.isArray(msg.attachments)) {
     for (const attachment of msg.attachments as Array<{ content?: unknown }>) {
       if (!attachment?.content) continue;
@@ -406,10 +482,13 @@ type OAIToolCall = {
 
 type OAIMessage =
   | { role: "user" | "system"; content: string | OAIContentPart[] }
-  | { role: "assistant"; content: string | null; tool_calls?: OAIToolCall[] }
+  | { role: "assistant"; content: string | null; reasoning_content?: string; tool_calls?: OAIToolCall[] }
   | { role: "tool"; tool_call_id: string; name: string; content: string };
 
-function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: unknown }): OAIMessage[] {
+function messageToOpenAI(
+  msg: { role: unknown; content: unknown; attachments?: unknown },
+  { reasoningField = false }: { reasoningField?: boolean } = {},
+): OAIMessage[] {
   const role = (msg.role as string) ?? "user";
   const blocks = Array.isArray(msg.content) ? msg.content : [];
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
@@ -430,6 +509,7 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
   if (role === "assistant") {
     const out: OAIMessage[] = [];
     let textParts: string[] = [];
+    let reasoning: string[] = [];
     let toolCalls: OAIToolCall[] = [];
     let toolResults: OAIMessage[] = [];
     let callCount = 0;
@@ -437,13 +517,15 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
 
     const flush = () => {
       const content = textParts.join("\n\n") || null;
+      const thought = reasoning.length > 0 ? { reasoning_content: reasoning.join("\n\n") } : {};
       out.push(
         toolCalls.length > 0
-          ? { role: "assistant", content, tool_calls: toolCalls }
-          : { role: "assistant", content: content ?? "" },
+          ? { role: "assistant", content, ...thought, tool_calls: toolCalls }
+          : { role: "assistant", content: content ?? "", ...thought },
         ...toolResults,
       );
       textParts = [];
+      reasoning = [];
       toolCalls = [];
       toolResults = [];
       roundId = null;
@@ -460,15 +542,23 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
         pushText(p.text);
       } else if (p.type === "reasoning" || p.type === "thinking") {
         const t = typeof p.thinking === "string" ? p.thinking : typeof p.text === "string" ? p.text : "";
-        if (t) pushText(`<thinking>\n${t}\n</thinking>`);
+        if (!reasoningField) {
+          if (t) pushText(`<thinking>\n${t}\n</thinking>`);
+        } else if (t.trim()) {
+          // Reasoning after a tool result belongs to the next turn.
+          if (toolResults.length > 0) flush();
+          reasoning.push(t);
+        }
       } else if (p.type === "image" && typeof p.image === "string" && p.image) {
-        pushText("[image attachment]");
+        if (!reasoningField) pushText("[image attachment]");
       } else if (p.type === "tool-call") {
         const callRoundId = codexLocalToolRoundId(p.provenance);
         // A completed local call with no round (a forced recall) is its own exchange, as in the chat adapter.
+        // Training takes every call with no round so: batched, the second would not see the first's result.
         const ownPair =
           callRoundId === null &&
-          (p.provenance as { source?: unknown } | undefined)?.source === "local" &&
+          (reasoningField ||
+            (p.provenance as { source?: unknown } | undefined)?.source === "local") &&
           p.result !== undefined &&
           p.result !== null;
         if (toolCalls.length > 0 && (ownPair || startsNewCodexToolRound(roundId, callRoundId))) flush();
@@ -491,7 +581,7 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
       }
     }
 
-    if (out.length === 0 || textParts.length > 0 || toolCalls.length > 0) flush();
+    if (out.length === 0 || textParts.length > 0 || reasoning.length > 0 || toolCalls.length > 0) flush();
     return out;
   }
 
@@ -519,27 +609,7 @@ export async function exportConversationShareGPT(
   threadId: string,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  const messages = await loadConversationMessages(threadId, {
-    includeSiblings: exportFormatIncludesSiblings("sharegpt"),
-    liveBranch,
-    alternating: true,
-  });
-  if (!messages) return;
-
-  const conversations: Array<{ from: string; value: string }> = [];
-  for (const msg of messages) {
-    const role = msg.role as string;
-    const from = role === "user" ? "human" : role === "system" ? "system" : "gpt";
-    const value = messageToText(msg);
-    if (value.trim()) conversations.push({ from, value });
-  }
-
-  if (conversations.length === 0) { toast.info("No exportable content."); return; }
-  await downloadBlob(
-    ndjsonBody([JSON.stringify({ conversations })]),
-    `${await conversationBasename(threadId)}.jsonl`,
-    "application/x-ndjson",
-  );
+  return exportConversation(threadId, "sharegpt", liveBranch);
 }
 
 // OpenAI/ChatML JSONL: {"messages": [{"role","content"}, ...]} per conversation; Unsloth reads this as a ChatML dataset.
@@ -547,59 +617,21 @@ export async function exportConversationRawJsonl(
   threadId: string,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  return exportConversationJsonl(threadId, "training", liveBranch);
+  return exportConversation(threadId, "jsonl-raw", liveBranch);
 }
 
 export async function exportConversationMessagesJsonl(
   threadId: string,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  return exportConversationJsonl(threadId, "messages", liveBranch);
-}
-
-async function exportConversationJsonl(
-  threadId: string,
-  layout: ConversationJsonlLayout,
-  liveBranch?: string[] | null,
-): Promise<void> {
-  const messages = await loadConversationMessages(threadId, {
-    includeSiblings: exportFormatIncludesSiblings(
-      layout === "training" ? "jsonl-raw" : "jsonl-messages",
-    ),
-    liveBranch,
-    alternating: true,
-  });
-  if (!messages) return;
-
-  const oaiMsgs: OAIMessage[] = messages.flatMap((msg) => messageToOpenAI(msg));
-  if (oaiMsgs.length === 0) { toast.info("No exportable content."); return; }
-  await downloadBlob(
-    ndjsonBody([conversationJsonlBody(oaiMsgs, layout)]),
-    `${await conversationBasename(threadId)}${layout === "messages" ? " messages" : ""}.jsonl`,
-    "application/x-ndjson",
-  );
+  return exportConversation(threadId, "jsonl-messages", liveBranch);
 }
 
 export async function exportConversationCsv(
   threadId: string,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  const messages = await loadConversationMessages(threadId, { liveBranch });
-  if (!messages) return;
-
-  const rows = ["role,content"];
-  for (const msg of messages) {
-    const content = messageToText(msg);
-    if (!content.trim()) continue;
-    rows.push(`${csvEscape(msg.role as string)},${csvEscape(content)}`);
-  }
-
-  if (rows.length <= 1) { toast.info("No exportable content."); return; }
-  await downloadBlob(
-    csvDocument(rows),
-    `${await conversationBasename(threadId)}.csv`,
-    CSV_MIME,
-  );
+  return exportConversation(threadId, "csv", liveBranch);
 }
 
 const loadDisplayedBranchMessages = (
@@ -608,6 +640,7 @@ const loadDisplayedBranchMessages = (
     emptyMessage?: string;
     includeInstructions?: boolean;
     liveBranch?: string[] | null;
+    stored?: StoredChat;
   } = {},
 ) => loadConversationMessages(threadId, { ...options, includeSiblings: false });
 
@@ -616,6 +649,12 @@ export const buildConversationMarkdownForThread =
     loadMessages: loadDisplayedBranchMessages,
     renderMessage: messageToMarkdown,
   });
+
+const storedChatMarkdown = (threadId: string, stored?: StoredChat): Promise<string | null> =>
+  createConversationMarkdownBuilder<MessageRecord>({
+    loadMessages: (id) => loadDisplayedBranchMessages(id, { stored }),
+    renderMessage: messageToMarkdown,
+  })(threadId);
 
 export const exportConversationMarkdown = (
   threadId: string,
@@ -633,10 +672,13 @@ async function loadConversationForHtml(
   format: "html" | "pdf",
   title?: string,
   liveBranch?: string[] | null,
+  stored?: StoredChat,
 ): Promise<NamedConversationHtml | null> {
-  const messages = await loadDisplayedBranchMessages(threadId, { liveBranch });
+  const messages = await loadDisplayedBranchMessages(threadId, { liveBranch, stored });
   if (!messages) return null;
-  const thread = await getStoredChatThread(threadId).catch(() => undefined);
+  const thread = stored
+    ? stored.thread
+    : await getStoredChatThread(threadId).catch(() => undefined);
   const side = thread?.pairId ? threadId : undefined;
   const converted = await Promise.all(messages.map(async (msg) => {
       const images: string[] = [];
@@ -656,7 +698,7 @@ async function loadConversationForHtml(
         content: stripSearchImageTokens(
           msg.role === "user" || msg.role === "system"
             ? messageToText(rest)
-            : messageToMarkdown(rest, format),
+            : messageToMarkdown({ ...rest, role: msg.role }, format),
         ),
         images,
         model: model?.name,
@@ -807,11 +849,16 @@ async function saveConversationAsProjectSource(
     includeInstructions: false,
   });
   if (!messages) return "skipped";
+  const outsideProject = await filesOutsideProject(projectId, messages);
   const markdown = buildConversationMarkdown(
     messages.map((msg) => ({
       role: String(msg.role ?? ""),
-      // Project sources are retrieved into context, so strip renderer tokens.
-      content: stripSearchImageTokens(messageToMarkdown(msg)),
+      content: stripSearchImageTokens(
+        messageToMarkdown({
+          ...msg,
+          content: withoutProjectPassages(msg.content, outsideProject),
+        }),
+      ),
     })),
   );
   if (!markdown) {
@@ -898,12 +945,46 @@ export const COMBINED_EXPORT_FORMATS_LIST = EXPORT_FORMATS_LIST.filter(
 async function buildThreadContent(
   threadId: string,
   format: ConvExportFormat,
+  stored?: StoredChat,
+  leftOut?: LeftOut,
 ): Promise<string | null> {
-  const messages = await loadConversationMessages(threadId, {
-    includeSiblings: exportFormatIncludesSiblings(format),
-  });
-  if (!messages) return null;
+  if (format === "markdown") return storedChatMarkdown(threadId, stored);
+  const messages = await loadMessagesForFormat(threadId, format, { stored, leftOut });
+  return messages && messagesAsFormat(messages, format);
+}
 
+const loadMessagesForFormat = (
+  threadId: string,
+  format: ConvExportFormat,
+  {
+    leftOut = { unfinished: 0 },
+    ...from
+  }: { stored?: StoredChat; liveBranch?: string[] | null; leftOut?: LeftOut },
+) =>
+  loadConversationMessages(threadId, {
+    ...from,
+    // Every other format is a copy of the chat and keeps all of it.
+    ...(format === "jsonl-raw" || format === "sharegpt" ? { leftOut } : {}),
+    includeSiblings: exportFormatIncludesSiblings(format),
+    alternating: format !== "csv",
+  });
+
+function notifyNothingToExport({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No finished answers to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No exportable content.",
+  );
+}
+
+export function notifyUnfinishedLeftOut({ unfinished }: LeftOut): void {
+  if (unfinished > 0) toast.info(`${unfinishedAnswersNote(unfinished)} of the training data.`);
+}
+
+function messagesAsFormat(
+  messages: MessageRecord[],
+  format: ConvExportFormat,
+): string | null {
   if (format === "jsonl-raw" || format === "jsonl-messages") {
     const oaiMsgs: OAIMessage[] = messages.flatMap((msg) => messageToOpenAI(msg));
     if (oaiMsgs.length === 0) return null;
@@ -917,37 +998,58 @@ async function buildThreadContent(
     const conversations: Array<{ from: string; value: string }> = [];
     for (const msg of messages) {
       const role = msg.role as string;
-      const value = messageToText(msg);
+      const value = messageToText(msg, withoutSourceMarks);
       if (value.trim()) conversations.push({ from: role === "user" ? "human" : role === "system" ? "system" : "gpt", value });
     }
     if (conversations.length === 0) return null;
     return JSON.stringify({ conversations });
   }
 
-  if (format === "markdown") {
-    return await buildConversationMarkdownForThread(threadId);
-  }
-
   const rows = csvMessageRows(messages);
   return rows.length > 0 ? rows.join("\n") : null;
+}
+
+async function exportConversation(
+  threadId: string,
+  format: ConvExportFormat,
+  liveBranch?: string[] | null,
+): Promise<void> {
+  const leftOut: LeftOut = { unfinished: 0 };
+  const messages = await loadMessagesForFormat(threadId, format, { liveBranch, leftOut });
+  if (!messages) return;
+  const content = messagesAsFormat(messages, format);
+  if (!content) { notifyNothingToExport(leftOut); return; }
+  const header = csvHeader(format);
+  await downloadBlob(
+    header ? csvDocument([header, content]) : ndjsonBody([content]),
+    `${await conversationBasename(threadId)}${format === "jsonl-messages" ? " messages" : ""}.${exportExt(format)}`,
+    exportMime(format),
+  );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 function csvMessageRows(messages: MessageRecord[]): string[] {
   const rows: string[] = [];
   for (const msg of messages) {
-    const content = messageToText(msg);
+    const content = messageToText(msg, numberedSourceMarks);
     if (!content.trim()) continue;
     rows.push(`${csvEscape(msg.role as string)},${csvEscape(content)}`);
   }
   return rows;
 }
 
-async function combinedConversationsCsv(threadIds: string[]): Promise<string | null> {
+async function combinedConversationsCsv(
+  threadIds: string[],
+  known?: ThreadRecord[],
+): Promise<string | null> {
   const rows: string[] = [];
   let chat = 0;
-  for (const { id, title } of await titledConversations(threadIds)) {
+  const conversations = await titledConversations(threadIds, known);
+  const read = readAhead(threadIds);
+  for (const { id, title } of conversations) {
     const messages = await loadConversationMessages(id, {
       includeSiblings: exportFormatIncludesSiblings("csv"),
+      stored: await read(id),
     });
     const messageRows = messages ? csvMessageRows(messages) : [];
     if (messageRows.length === 0) continue;
@@ -981,6 +1083,7 @@ export async function exportBulkConversationsMerged(
   threadIds: string[],
   format: ConvExportFormat,
   basename: string,
+  known?: ThreadRecord[],
 ): Promise<void> {
   if (threadIds.length === 0) { toast.info("No conversations to export."); return; }
   if (!canMergeConversationExport(format) && threadIds.length > 1) {
@@ -990,8 +1093,10 @@ export async function exportBulkConversationsMerged(
 
   if (format === "html" || format === "pdf") {
     const conversations: NamedConversationHtml[] = [];
-    for (const { id, title } of await titledConversations(threadIds)) {
-      const conversation = await loadConversationForHtml(id, format, title);
+    const titled = await titledConversations(threadIds, known);
+    const read = readAhead(threadIds);
+    for (const { id, title } of titled) {
+      const conversation = await loadConversationForHtml(id, format, title, undefined, await read(id));
       if (conversation) conversations.push(conversation);
     }
     const body = buildConversationHtmlBody(conversations, format === "html");
@@ -1008,10 +1113,10 @@ export async function exportBulkConversationsMerged(
   }
 
   if (format === "markdown" && threadIds.length > 1) {
-    const conversations = await titledConversations(threadIds);
-    const body = await buildNamedConversationsMarkdown(
-      conversations,
-      buildConversationMarkdownForThread,
+    const conversations = await titledConversations(threadIds, known);
+    const read = readAhead(threadIds);
+    const body = await buildNamedConversationsMarkdown(conversations, async (id) =>
+      storedChatMarkdown(id, await read(id)),
     );
     if (!body) { toast.info("No exportable content."); return; }
     await downloadBlob(
@@ -1023,21 +1128,23 @@ export async function exportBulkConversationsMerged(
   }
 
   if (format === "csv" && threadIds.length > 1) {
-    const body = await combinedConversationsCsv(threadIds);
+    const body = await combinedConversationsCsv(threadIds, known);
     if (!body) { toast.info("No exportable content."); return; }
     await downloadBlob(body, `${basename}.csv`, CSV_MIME);
     return;
   }
 
   const parts: string[] = [];
+  const leftOut: LeftOut = { unfinished: 0 };
   const header = csvHeader(format);
+  const read = readAhead(threadIds);
 
   for (const id of threadIds) {
-    const content = await buildThreadContent(id, format);
+    const content = await buildThreadContent(id, format, await read(id), leftOut);
     if (content) parts.push(content);
   }
 
-  if (parts.length === 0) { toast.info("No exportable content."); return; }
+  if (parts.length === 0) { notifyNothingToExport(leftOut); return; }
 
   const body = header
     ? csvDocument([header, ...parts])
@@ -1050,17 +1157,29 @@ export async function exportBulkConversationsMerged(
     `${basename}.${exportExt(format)}`,
     exportMime(format),
   );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 /** Thread titles, with compare halves named by model so the two can be told apart. */
 async function titledConversations(
   threadIds: string[],
-): Promise<Array<{ id: string; title: string }>> {
-  const conversations: Array<{ id: string; title: string }> = [];
+  known: ThreadRecord[] = [],
+): Promise<Array<{ id: string; title: string; projectId: string | null }>> {
+  const conversations: Array<{ id: string; title: string; projectId: string | null }> = [];
   const pairs = new Map<string, ThreadRecord[]>();
+  const threads = new Map<string, ThreadRecord | undefined>(known.map((t) => [t.id, t]));
+  await runWithConcurrency(
+    threadIds.filter((id) => !threads.has(id)),
+    CHATS_READ_AHEAD,
+    async (id) => void threads.set(id, await getStoredChatThread(id)),
+  );
   for (const id of threadIds) {
-    const thread = await getStoredChatThread(id);
-    conversations.push({ id, title: thread?.title?.trim() || id });
+    const thread = threads.get(id);
+    conversations.push({
+      id,
+      title: thread?.title?.trim() || id,
+      projectId: thread?.projectId ?? null,
+    });
     if (thread?.pairId) {
       const halves = pairs.get(thread.pairId) ?? [];
       halves.push(thread);
@@ -1082,13 +1201,13 @@ async function titledConversations(
   return conversations;
 }
 
-async function zipPathsByChat(threadIds: string[], ext: string): Promise<Map<string, string>> {
-  const conversations = await titledConversations(threadIds);
-  const projectOf = new Map<string, string | null>();
-  for (const { id } of conversations) {
-    projectOf.set(id, (await getStoredChatThread(id))?.projectId ?? null);
-  }
-  const places = new Set(projectOf.values());
+async function zipPathsByChat(
+  threadIds: string[],
+  ext: string,
+  known?: ThreadRecord[],
+): Promise<Map<string, string>> {
+  const conversations = await titledConversations(threadIds, known);
+  const places = new Set(conversations.map(({ projectId }) => projectId));
   const names = new Map<string, string>();
   if (places.size > 1) {
     for (const project of await listChatProjects({ includeArchived: true }).catch(() => [])) {
@@ -1096,14 +1215,11 @@ async function zipPathsByChat(threadIds: string[], ext: string): Promise<Map<str
     }
   }
   return zipEntryPaths(
-    conversations.map(({ id, title }) => {
-      const project = projectOf.get(id);
-      return {
-        id,
-        title,
-        folder: places.size > 1 && project ? (names.get(project) ?? project) : null,
-      };
-    }),
+    conversations.map(({ id, title, projectId }) => ({
+      id,
+      title,
+      folder: places.size > 1 && projectId ? (names.get(projectId) ?? projectId) : null,
+    })),
     ext,
   );
 }
@@ -1112,19 +1228,23 @@ export async function exportBulkConversationsSeparate(
   threadIds: string[],
   format: ConvExportFormat,
   basename: string,
+  known?: ThreadRecord[],
 ): Promise<void> {
   if (threadIds.length === 0) { toast.info("No conversations to export."); return; }
 
-  const { zipSync, strToU8 } = await import("fflate");
+  const { strToU8 } = await import("fflate");
   const ext = exportExt(format);
   const header = csvHeader(format);
   const files: Record<string, Uint8Array> = {};
-  const paths = await zipPathsByChat(threadIds, ext);
+  const leftOut: LeftOut = { unfinished: 0 };
+  const paths = await zipPathsByChat(threadIds, ext, known);
+  const read = readAhead(threadIds);
 
   for (const id of threadIds) {
     const path = paths.get(id) ?? `${id}.${ext}`;
+    const stored = await read(id);
     if (format === "html" || format === "pdf") {
-      const conversation = await loadConversationForHtml(id, format);
+      const conversation = await loadConversationForHtml(id, format, undefined, undefined, stored);
       const body = conversation ? buildConversationHtmlBody([conversation], format === "html") : "";
       if (!conversation || !body) continue;
       files[path] =
@@ -1133,16 +1253,17 @@ export async function exportBulkConversationsSeparate(
           : await pdfBytes(conversation.title, body, conversation.model);
       continue;
     }
-    const content = await buildThreadContent(id, format);
+    const content = await buildThreadContent(id, format, stored, leftOut);
     if (!content) continue;
     const body = header ? csvDocument([header, content]) : ndjsonBody([content]);
     files[path] = strToU8(body);
   }
 
-  if (Object.keys(files).length === 0) { toast.info("No exportable content."); return; }
+  if (Object.keys(files).length === 0) { notifyNothingToExport(leftOut); return; }
 
-  const zipped = zipSync(files);
+  const zipped = await zipFiles(files);
   await downloadBlob(zipped, `${basename}.zip`, "application/zip");
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 const SCOPE_BASENAMES = {
@@ -1173,9 +1294,9 @@ export async function bulkExportConversationsByScope(
     const ts = new Date().toISOString().slice(0, 10);
     const basename = `${SCOPE_BASENAMES[scope]}-${ts}`;
     if (merged) {
-      await exportBulkConversationsMerged(ids, format, basename);
+      await exportBulkConversationsMerged(ids, format, basename, threads);
     } else {
-      await exportBulkConversationsSeparate(ids, format, basename);
+      await exportBulkConversationsSeparate(ids, format, basename, threads);
     }
   } catch (error) {
     if (!isDownloadCancelled(error)) {
@@ -1184,11 +1305,15 @@ export async function bulkExportConversationsByScope(
   }
 }
 
-// One JSONL line per conversation, string-only content in system/user/assistant turns: the training tab detects this as ChatML natively and it works with train-on-completions masking. Reasoning, tool calls and images are dropped for clean SFT targets.
+// One JSONL line per conversation, string-only content: the training tab detects this as ChatML natively and it works with train-on-completions masking. Images are dropped.
 
 export type FineTuneMessage = {
-  role: "system" | "user" | "assistant";
-  content: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  reasoning_content?: string;
+  tool_calls?: OAIToolCall[];
+  tool_call_id?: string;
+  name?: string;
 };
 
 const FINE_TUNE_ROLES = new Set(["system", "user", "assistant"]);
@@ -1231,8 +1356,12 @@ function mergeSameRoleTurns(turns: FineTuneMessage[]): FineTuneMessage[] {
   const merged: FineTuneMessage[] = [];
   for (const turn of turns) {
     const last = merged[merged.length - 1];
-    if (last && last.role === turn.role) {
-      last.content += `\n\n${turn.content}`;
+    // Tool calls and their results stay separate messages.
+    if (last && last.role === turn.role && turn.role !== "tool" && !last.tool_calls) {
+      last.content = [last.content, turn.content].filter(Boolean).join("\n\n");
+      const reasoning = [last.reasoning_content, turn.reasoning_content].filter(Boolean);
+      if (reasoning.length > 0) last.reasoning_content = reasoning.join("\n\n");
+      if (turn.tool_calls) last.tool_calls = turn.tool_calls;
     } else {
       merged.push({ ...turn });
     }
@@ -1240,9 +1369,56 @@ function mergeSameRoleTurns(turns: FineTuneMessage[]): FineTuneMessage[] {
   return merged;
 }
 
+const AGENT_STEPS = new Set(["reasoning", "thinking", "tool-call"]);
+
+const hasAgentSteps = (content: unknown): content is { type: string }[] =>
+  Array.isArray(content) && content.some((b) => AGENT_STEPS.has(b?.type));
+
+/** An assistant message as its reply, reasoning, tool calls and their results. */
+function assistantAgentTurns(msg: {
+  role: unknown;
+  content: { type: string }[];
+  attachments?: unknown;
+}): FineTuneMessage[] {
+  const messages = messageToOpenAI(
+    { ...msg, content: msg.content.filter(Boolean).map(trainingToolPart) },
+    { reasoningField: true },
+  );
+  return messages.flatMap((m, index): FineTuneMessage[] => {
+    if (m.role === "tool") return [m];
+    if (m.role !== "assistant") return [];
+    const content = withoutSourceMarks(m.content ?? "").trim();
+    // A call that never got a result cannot be trained on. Ids can repeat across
+    // rounds, so only the results that follow this turn answer its calls.
+    const results: Array<string | undefined> = [];
+    for (const next of messages.slice(index + 1)) {
+      if (next.role !== "tool") break;
+      results.push(next.tool_call_id);
+    }
+    const calls = (m.tool_calls ?? []).filter((call) => {
+      const at = results.indexOf(call.id);
+      if (at >= 0) results.splice(at, 1);
+      return at >= 0;
+    });
+    if (!content && calls.length === 0) return [];
+    return [
+      {
+        role: "assistant",
+        // DeepSeek templates skip the calls of a turn whose content is a string.
+        content: content || null,
+        ...(m.reasoning_content
+          ? { reasoning_content: withoutSourceMarks(m.reasoning_content) }
+          : {}),
+        ...(calls.length > 0 ? { tool_calls: calls } : {}),
+      },
+    ];
+  });
+}
+
 /** Merges same-role turns and drops leading assistant and trailing non-assistant turns. */
 function messagesToFineTuneTurns(
   messages: Array<{ role: unknown; content: unknown; attachments?: unknown }>,
+  keepAgentSteps: boolean,
 ): { turns: FineTuneMessage[] | null; mediaOnlyExchanges: number } {
   const raw: FineTuneMessage[] = [];
   let dropExchange = false;
@@ -1251,7 +1427,8 @@ function messagesToFineTuneTurns(
   for (const msg of messages) {
     const role = msg.role as FineTuneMessage["role"];
     if (!FINE_TUNE_ROLES.has(role)) continue;
-    const content = messageToPlainText(msg);
+    const text = messageToPlainText(msg);
+    const content = role === "assistant" ? withoutSourceMarks(text).trim() : text;
     // Any assistant turn, even one without text, answers the prompts before it.
     if (role === "user" && previousRole === "assistant") dropExchange = false;
     if (role !== "system") previousRole = role;
@@ -1263,7 +1440,12 @@ function messagesToFineTuneTurns(
       dropExchange = true;
       mediaOnlyExchanges += 1;
     }
-    if ((dropExchange && role !== "system") || !content) continue;
+    if (dropExchange && role !== "system") continue;
+    if (keepAgentSteps && role === "assistant" && hasAgentSteps(msg.content)) {
+      raw.push(...assistantAgentTurns({ ...msg, content: msg.content }));
+      continue;
+    }
+    if (!content) continue;
     raw.push({ role, content });
   }
   const firstUser = raw.findIndex((t) => t.role === "user");
@@ -1271,8 +1453,16 @@ function messagesToFineTuneTurns(
   const turns = mergeSameRoleTurns(
     raw.filter((t, i) => i >= firstUser || t.role === "system"),
   );
-  while (turns.length > 0 && turns[turns.length - 1].role !== "assistant") {
-    turns.pop();
+  // A conversation must end on a reply, not on a tool call or its result.
+  while (
+    turns.length > 0 &&
+    (turns[turns.length - 1].role !== "assistant" || turns[turns.length - 1].tool_calls)
+  ) {
+    const { tool_calls, reasoning_content, content } = turns.pop()!;
+    // Keep what the reply said before a call it never followed up on.
+    if (tool_calls && content) {
+      turns.push({ role: "assistant", content, ...(reasoning_content ? { reasoning_content } : {}) });
+    }
   }
   const hasUser = turns.some((t) => t.role === "user");
   const hasAssistant = turns.some((t) => t.role === "assistant");
@@ -1284,11 +1474,12 @@ export type FineTuneExportResult = {
   conversations: number;
   skipped: number;
   mediaOnlyExchanges: number;
+  unfinished: number;
 };
 
 export type FineTuneFormat = "openai" | "sharegpt" | "alpaca";
 
-const SHAREGPT_FROM: Record<FineTuneMessage["role"], string> = {
+const SHAREGPT_FROM: Record<Exclude<FineTuneMessage["role"], "tool">, string> = {
   system: "system",
   user: "human",
   assistant: "gpt",
@@ -1303,8 +1494,8 @@ function turnsToFineTuneLines(
     return [
       JSON.stringify({
         conversations: turns.map((t) => ({
-          from: SHAREGPT_FROM[t.role],
-          value: t.content,
+          from: SHAREGPT_FROM[t.role as keyof typeof SHAREGPT_FROM],
+          value: t.content ?? "",
         })),
       }),
     ];
@@ -1315,12 +1506,13 @@ function turnsToFineTuneLines(
     let system = "";
     let pendingUser: string | null = null;
     for (const t of turns) {
+      const text = t.content ?? "";
       if (t.role === "system") {
-        system = system ? `${system}\n\n${t.content}` : t.content;
+        system = system ? `${system}\n\n${text}` : text;
         continue;
       }
       if (t.role === "user") {
-        pendingUser = t.content;
+        pendingUser = text;
         continue;
       }
       if (pendingUser === null) continue;
@@ -1331,10 +1523,10 @@ function turnsToFineTuneLines(
         JSON.stringify({
           instruction: pendingUser,
           input: inputParts.join("\n\n"),
-          output: t.content,
+          output: text,
         }),
       );
-      context.push(`User: ${pendingUser}`, `Assistant: ${t.content}`);
+      context.push(`User: ${pendingUser}`, `Assistant: ${text}`);
       pendingUser = null;
     }
     return lines;
@@ -1351,12 +1543,10 @@ export async function buildFineTuneJsonl(
   let conversations = 0;
   let skipped = 0;
   let mediaOnlyExchanges = 0;
+  let unfinished = 0;
+  const read = readAhead(ids);
   for (const id of ids) {
-    const liveBranch = liveThreadBranch(id);
-    const [raw, instructions] = await Promise.all([
-      listStoredChatMessages(id),
-      chatInstructionsTurn(id),
-    ]);
+    const { raw, instructions, liveBranch } = await read(id);
     // A character chat's turns only make sense with its cards and hidden turns, which this format lacks.
     if (characterChatTranscript(raw)) {
       skipped += 1;
@@ -1372,10 +1562,13 @@ export async function buildFineTuneJsonl(
           headId: branchHeadId(id, liveBranch, raw),
         }) as typeof raw)
       : raw;
-    const { turns, mediaOnlyExchanges: mediaOnly } = messagesToFineTuneTurns([
-      ...instructions,
-      ...ordered,
-    ]);
+    const finished = withoutUnfinishedAnswers(ordered);
+    unfinished += finished.unfinished;
+    // ShareGPT and Alpaca have no shape for tool calls, so they stay text only.
+    const { turns, mediaOnlyExchanges: mediaOnly } = messagesToFineTuneTurns(
+      [...instructions, ...finished.messages],
+      format === "openai",
+    );
     const converted = turns ? turnsToFineTuneLines(turns, format) : [];
     mediaOnlyExchanges += mediaOnly;
     if (converted.length === 0) {
@@ -1385,17 +1578,25 @@ export async function buildFineTuneJsonl(
     conversations += 1;
     lines.push(...converted);
   }
-  return { lines, conversations, skipped, mediaOnlyExchanges };
+  return { lines, conversations, skipped, mediaOnlyExchanges, unfinished };
+}
+
+export function notifyNoFineTuneChats({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No chats with a finished exchange to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No chats with a user and assistant exchange to export.",
+  );
 }
 
 /** Download the fine-tuning JSONL; returns the conversation count. */
 export async function exportFineTuneJsonl(
   format: FineTuneFormat = "openai",
 ): Promise<number> {
-  const { lines, conversations, skipped, mediaOnlyExchanges } =
+  const { lines, conversations, skipped, mediaOnlyExchanges, unfinished } =
     await buildFineTuneJsonl(format);
   if (conversations === 0) {
-    toast.info("No chats with a user and assistant exchange to export.");
+    notifyNoFineTuneChats({ unfinished });
     return 0;
   }
   const suffix = format === "openai" ? "" : `-${format}`;
@@ -1413,6 +1614,7 @@ export async function exportFineTuneJsonl(
       `${mediaOnlyExchanges} media-only exchange${mediaOnlyExchanges === 1 ? "" : "s"} left out`,
     );
   }
+  if (unfinished > 0) notes.push(unfinishedAnswersNote(unfinished));
   if (notes.length > 0) {
     toast.success(
       `Exported ${conversations} conversation${conversations === 1 ? "" : "s"} (${notes.join(", ")}).`,
@@ -1514,6 +1716,25 @@ async function importPromptsFromText(text: string, isCsv: boolean): Promise<{ co
   }
   if (entries.length > 0) await bulkSavePromptEntries(entries);
   return { count: entries.length, skipped };
+}
+
+// Both tabs share one Import button: Studio's own exports go to their tab, anything else to the open one.
+function importTab(text: string, isCsv: boolean, openTab: Tab): Tab {
+  if (isCsv) {
+    const [header = []] = parseCsv(text.split(/[\r\n]/, 1)[0]);
+    const columns = header.map((cell) => cell.trim().toLowerCase()).join(",");
+    if (columns === PROMPTS_CSV_HEADER) return "prompts";
+    if (columns === PROMPT_LIST_CSV_HEADER || columns === PROMPT_LISTS_CSV_HEADER) return "lists";
+    return openTab;
+  }
+  try {
+    const record = JSON.parse(text.split("\n").find((line) => line.trim()) ?? "") as Record<string, unknown>;
+    const isPrompt = typeof record.text === "string";
+    if (isPrompt !== Array.isArray(record.items)) return isPrompt ? "prompts" : "lists";
+  } catch {
+    /* */
+  }
+  return openTab;
 }
 
 async function importListsFromText(text: string, isCsv: boolean): Promise<{ count: number; skipped: number }> {
@@ -1843,24 +2064,26 @@ function relativeTime(ts: number): string {
 }
 
 // `current` drives the roving tabindex, keeping the rail one tab stop.
-function RailRow({
+const RailRow = memo(function RailRow({
+  id,
   title,
-  preview,
+  text,
   selected,
   current,
   dirty,
   badge,
-  leading,
+  pinned,
   onSelect,
 }: {
+  id: string;
   title: string;
-  preview: string;
+  text: string;
   selected: boolean;
   current: boolean;
   dirty: boolean;
   badge?: string;
-  leading?: ReactElement | null;
-  onSelect: () => void;
+  pinned: boolean;
+  onSelect: (id: string) => void;
 }): ReactElement {
   return (
     <button
@@ -1868,7 +2091,7 @@ function RailRow({
       data-rail-row=""
       tabIndex={current ? 0 : -1}
       aria-current={selected ? "true" : undefined}
-      onClick={onSelect}
+      onClick={() => onSelect(id)}
       className={cn(
         "w-full rounded-md px-2.5 py-2 text-left transition-colors border",
         "focus-visible:ring-1 focus-visible:ring-ring outline-none",
@@ -1878,7 +2101,9 @@ function RailRow({
       )}
     >
       <div className="flex items-center gap-1.5">
-        {leading}
+        {pinned && (
+          <HugeiconsIcon icon={BookmarkIcon} className="size-3 shrink-0 fill-primary text-primary" />
+        )}
         <span className="flex-1 truncate text-xs font-medium tracking-tight">{title}</span>
         {dirty && (
           <span className="size-1.5 shrink-0 rounded-full bg-primary" title="Unsaved changes" />
@@ -1889,10 +2114,54 @@ function RailRow({
           </span>
         )}
       </div>
-      <p className="mt-0.5 truncate text-ui-11 text-muted-foreground/70">{preview}</p>
+      <p className="mt-0.5 truncate text-ui-11 text-muted-foreground/70">
+        {text.replace(/\s+/g, " ").trim()}
+      </p>
     </button>
   );
-}
+});
+
+// Its own component, so a closed dialog does not walk the list on each letter typed in the composer.
+const RailRows = memo(function RailRows({
+  entries,
+  drafts,
+  pinnedIds,
+  selectedId,
+  composing,
+  onSelect,
+}: {
+  entries: Array<PromptEntry | PromptListEntry>;
+  drafts: ReadonlyMap<string, unknown>;
+  pinnedIds: string[];
+  selectedId: string | null;
+  composing: boolean;
+  onSelect: (id: string) => void;
+}): ReactElement {
+  return (
+    <>
+      {entries.map((entry) => (
+        <RailRow
+          key={entry.id}
+          id={entry.id}
+          title={entry.name}
+          text={"items" in entry ? (entry.items[0] ?? "") : entry.text}
+          badge={
+            "items" in entry
+              ? String(entry.items.length)
+              : entry.kind
+                ? KIND_LABEL[entry.kind]
+                : undefined
+          }
+          selected={!composing && entry.id === selectedId}
+          current={entry.id === selectedId}
+          dirty={drafts.has(entry.id)}
+          pinned={pinnedIds.includes(entry.id)}
+          onSelect={onSelect}
+        />
+      ))}
+    </>
+  );
+});
 
 function EmptyDetail({
   icon,
@@ -2063,6 +2332,7 @@ function PromptDetail({
         />
       ) : (
         <textarea
+          data-chat-prompt=""
           value={text}
           onChange={(e) => update({ text: e.target.value })}
           placeholder="Prompt text..."
@@ -2236,6 +2506,7 @@ function NewPromptForm({
         className="w-full shrink-0 rounded-full border-0 bg-background/80 px-3 py-2 text-sm font-medium ring-1 ring-border/60 outline-none focus:ring-ring transition-shadow"
       />
       <textarea
+        data-chat-prompt=""
         value={text}
         onChange={(e) => setText(e.target.value)}
         placeholder="Write your prompt here..."
@@ -2587,16 +2858,25 @@ function NewPromptListForm({
 
 type Tab = "prompts" | "lists";
 
+const KIND_LABEL: Record<PromptKind, string> = {
+  image: "Image",
+  video: "Video",
+  audio: "Speech",
+  music: "Music",
+};
+
 export function PromptStorageDialog({
   open,
   onOpenChange,
   onUse,
   onRunList,
+  kind = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onUse: (text: string) => void;
   onRunList?: (items: string[]) => void;
+  kind?: PromptKind | null;
 }): ReactElement {
   const [activeTab, setActiveTab] = useState<Tab>("prompts");
   const [showNewPrompt, setShowNewPrompt] = useState(false);
@@ -2703,8 +2983,12 @@ export function PromptStorageDialog({
   );
 
   const refreshEntries = useCallback(async () => {
-    try { setPromptEntries(await listPromptEntries()); } catch {}
-  }, []);
+    try {
+      const entries = await listPromptEntries();
+      const away = (entry: PromptEntry) => Number((entry.kind ?? null) !== kind);
+      setPromptEntries(entries.sort((a, b) => away(a) - away(b)));
+    } catch {}
+  }, [kind]);
   const refreshLists = useCallback(async () => {
     try { setPromptLists(await listPromptLists()); } catch {}
   }, []);
@@ -2723,6 +3007,15 @@ export function PromptStorageDialog({
     setShowSuggestions(false);
     setShowNewPrompt(false);
     setShowNewList(false);
+  }, []);
+
+  const selectPrompt = useCallback((id: string) => {
+    setShowNewPrompt(false);
+    setSelectedPromptId(id);
+  }, []);
+  const selectList = useCallback((id: string) => {
+    setShowNewList(false);
+    setSelectedListId(id);
   }, []);
 
   const selectCreatedPrompt = useCallback(
@@ -2856,7 +3149,8 @@ export function PromptStorageDialog({
 
         let count = 0;
         let skipped = 0;
-        if (activeTab === "prompts") {
+        const target = importTab(text, isCsv, activeTab);
+        if (target === "prompts") {
           ({ count, skipped } = await importPromptsFromText(text, isCsv));
           void refreshEntries();
         } else {
@@ -2864,7 +3158,8 @@ export function PromptStorageDialog({
           void refreshLists();
         }
         if (count > 0) {
-          toast.success(`Imported ${count} item${count !== 1 ? "s" : ""}`, {
+          const suffix = target === activeTab ? "" : ` into ${target === "lists" ? "Prompt Lists" : "Saved Prompts"}`;
+          toast.success(`Imported ${count} item${count !== 1 ? "s" : ""}${suffix}`, {
             description: skipped > 0 ? `${skipped} line${skipped !== 1 ? "s" : ""} skipped (unrecognised format)` : undefined,
           });
         } else {
@@ -3025,48 +3320,27 @@ export function PromptStorageDialog({
                 onKeyDown={handleRailKeyDown}
                 className="min-h-0 flex-1 overflow-y-auto flex flex-col gap-0.5"
               >
-                {activeTab === "prompts" &&
-                  filteredPrompts.map((entry) => (
-                    <RailRow
-                      key={entry.id}
-                      title={entry.name}
-                      preview={entry.text.replace(/\s+/g, " ").trim()}
-                      selected={!showNewPrompt && entry.id === selectedPromptId}
-                      current={entry.id === selectedPromptId}
-                      dirty={promptDrafts.has(entry.id)}
-                      leading={
-                        pinnedPromptIds.includes(entry.id) ? (
-                          <HugeiconsIcon icon={BookmarkIcon} className="size-3 shrink-0 fill-primary text-primary" />
-                        ) : null
-                      }
-                      onSelect={() => {
-                        setShowNewPrompt(false);
-                        setSelectedPromptId(entry.id);
-                      }}
-                    />
-                  ))}
+                {activeTab === "prompts" && (
+                  <RailRows
+                    entries={filteredPrompts}
+                    drafts={promptDrafts}
+                    pinnedIds={pinnedPromptIds}
+                    selectedId={selectedPromptId}
+                    composing={showNewPrompt}
+                    onSelect={selectPrompt}
+                  />
+                )}
 
-                {activeTab === "lists" &&
-                  filteredLists.map((entry) => (
-                    <RailRow
-                      key={entry.id}
-                      title={entry.name}
-                      preview={(entry.items[0] ?? "").replace(/\s+/g, " ").trim()}
-                      badge={String(entry.items.length)}
-                      selected={!showNewList && entry.id === selectedListId}
-                      current={entry.id === selectedListId}
-                      dirty={listDrafts.has(entry.id)}
-                      leading={
-                        pinnedListIds.includes(entry.id) ? (
-                          <HugeiconsIcon icon={BookmarkIcon} className="size-3 shrink-0 fill-primary text-primary" />
-                        ) : null
-                      }
-                      onSelect={() => {
-                        setShowNewList(false);
-                        setSelectedListId(entry.id);
-                      }}
-                    />
-                  ))}
+                {activeTab === "lists" && (
+                  <RailRows
+                    entries={filteredLists}
+                    drafts={listDrafts}
+                    pinnedIds={pinnedListIds}
+                    selectedId={selectedListId}
+                    composing={showNewList}
+                    onSelect={selectList}
+                  />
+                )}
 
                 {activeTab === "prompts" && filteredPrompts.length === 0 && (
                   <p className="px-2 py-6 text-center text-ui-11 text-muted-foreground/60">

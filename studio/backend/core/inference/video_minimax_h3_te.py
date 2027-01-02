@@ -10,6 +10,7 @@ import functools
 from functools import lru_cache
 from typing import Any, Optional
 
+from . import hub_reachability
 from .diffusion_batched import HostMemoryLoadError, host_memory_load_error, is_host_memory_error
 from .diffusion_convrot import (  # noqa: F401  (re-export: callers and tests name them here)
     build_convrot_hadamard,
@@ -457,7 +458,8 @@ def load_h3_quantized_text_encoder(
 
         # Resolve as the stager did, so a cached legacy copy is read, not re-pulled.
         source_repo = h3_te_quant_source(scheme)
-        path = hf_hub_download_with_xet_fallback(
+        fetch = functools.partial(
+            hf_hub_download_with_xet_fallback,
             source_repo,
             filename,
             hf_token,
@@ -465,20 +467,34 @@ def load_h3_quantized_text_encoder(
             cancel_event = cancel_event,
             # Pinned to cache_dir alone, a moved cache folder would re-pull 27 GB.
             reuse_other_cache_root = True,
-            local_files_only = local_files_only,
             gguf_header_delta = True,
+        )
+        path = (
+            fetch(local_files_only = True)
+            if local_files_only
+            else hub_reachability.or_cached(
+                lambda: fetch(local_files_only = False),
+                lambda: fetch(local_files_only = True),
+            )
         )
 
         from .diffusion_families import pinned_revision_kwargs
 
-        config = transformers.AutoConfig.from_pretrained(
+        load_config = functools.partial(
+            transformers.AutoConfig.from_pretrained,
             local_base or base,
             **pinned_revision_kwargs(local_base or base),
             subfolder = "text_encoder",
             token = hf_token,
             cache_dir = cache_dir,
-            # local_base is None offline, so the hub id is read: the flag must be forwarded.
-            local_files_only = local_files_only,
+        )
+        config = (
+            load_config(local_files_only = True)
+            if local_files_only
+            else hub_reachability.or_cached(
+                lambda: load_config(local_files_only = False),
+                lambda: load_config(local_files_only = True),
+            )
         )
         text_config = getattr(config, "text_config", config)
         released_layers = int(getattr(text_config, "num_hidden_layers", 0))
@@ -608,6 +624,7 @@ def load_h3_quantized_text_encoder(
             )
         return encoder
     except Exception as exc:  # noqa: BLE001 -- fall back to the released bfloat16 encoder
+        raise_if_load_stopped()
         if (cancel_event is not None and cancel_event.is_set()) or (
             isinstance(exc, RuntimeError) and str(exc) == "Cancelled"
         ):
@@ -646,15 +663,18 @@ def _h3_gguf_state(encoder: Any, path: str, dtype: Any) -> tuple[dict, set, set]
     from utils.gguf_dims import read_padded_ggufs
 
     from .diffusion_weight_only_quant import gguf_tensor, gguf_weight_only_linear
+    from .gguf_threaded_read import read_arrays
 
     read_padded_ggufs()
     reader = gguf.GGUFReader(path)
+    arrays = read_arrays(path, reader) or [None] * len(reader.tensors)
     state: dict = {}
     quantized: set = set()
     swapped: set = set()
-    for t in reader.tensors:
+    for i, t in enumerate(reader.tensors):
         target = h3_te_remap_key(t.name)
-        tensor, qtype = gguf_tensor(t)
+        tensor, qtype = gguf_tensor(t, arrays[i])
+        arrays[i] = None
         if qtype is None:
             if tensor.is_floating_point() and dtype is not None:
                 tensor = tensor.to(dtype)
@@ -1216,6 +1236,8 @@ def stream_h3_text_encoder(
 H3_TE_RESIDENT_ENV = "UNSLOTH_H3_TE_RESIDENT"
 _H3_TE_RESIDENT_MIN_MIB = 1024
 _H3_TE_COPY_THREADS = 4
+# A clip takes up to 4.6 GiB after the load (RTX 5070, first start).
+_H3_CLIP_RAM_MIB = 5120
 # Windows commits the copy beside the mapping, even after freeing it, so it stays mapped there; "0" copies.
 H3_TE_WINDOWS_MAPPED_ENV = "UNSLOTH_H3_TE_WINDOWS_MAPPED"
 
@@ -1285,6 +1307,29 @@ def _streamed_host_tensors(target: Any, groups: Optional[list] = None) -> list:
     return out
 
 
+def _unlocked_blocks_mib(denoiser: Any) -> int:
+    """Blocks a small Radeon PC reads from the file in every step: a conditioner copy in their place sent 13 GB to swap."""
+    from .video_minimax_h3_residency import _small_radeon_pc, h3_offload_groups
+
+    if denoiser is None or not _small_radeon_pc():
+        return 0
+    waiting = _streamed_host_tensors(denoiser, h3_offload_groups(denoiser)[1])
+    return _host_mib([host for _group, tensor, host in waiting if tensor.device.type == "cpu"])
+
+
+_TE_CLIP_ROOM_ATTR = "_unsloth_te_clip_room_mib"
+
+
+def _h3_clip_room_mib(target: Any, freed_heap_mib: Optional[int]) -> int:
+    from .diffusion_small_host import _ENCODER_RESIDENT_RUNTIME_MIB as base
+
+    # Base plus the freed heap: a fixed larger room would shrink the copy, on some PCs to nothing.
+    if freed_heap_mib is not None:
+        room = min(_H3_CLIP_RAM_MIB, base + max(0, int(freed_heap_mib)))
+        setattr(target, _TE_CLIP_ROOM_ATTR, room)
+    return getattr(target, _TE_CLIP_ROOM_ATTR, base)
+
+
 def keep_h3_te_resident(
     text_encoder: Any,
     *,
@@ -1292,6 +1337,7 @@ def keep_h3_te_resident(
     groups: Optional[list] = None,
     host_ram: Any = None,
     denoiser: Any = None,
+    freed_heap_mib: Optional[int] = None,
 ) -> int:
     """Run after every load-time host allocation; ``host_ram`` is ``(total, available, commit)`` in MiB.
 
@@ -1337,12 +1383,19 @@ def keep_h3_te_resident(
         undo = _undo_list(target)  # marks the share as managed: later calls top it up
         if need <= 0:
             return 0
+        room = _h3_clip_room_mib(target, freed_heap_mib)
+        unlocked = _unlocked_blocks_mib(denoiser)
+        if unlocked:
+            room = _H3_CLIP_RAM_MIB  # less than the full clip need pushes these blocks out, or the server into swap
+        if available is not None:
+            available = max(0, int(available) - unlocked)
         share, why = encoder_resident_share_mib(
             need,
             host_total_mib = total,
             host_available_mib = available,
             host_commit_mib = commit,
             min_share_mib = min(need, _H3_TE_RESIDENT_MIN_MIB),
+            runtime_mib = room,
         )
         if share <= 0:
             if logger is not None:
@@ -1467,6 +1520,7 @@ class _MappedLayerReadAhead:
         from .diffusion_minimax_h3_image_te_read import read_ahead, wanted
         from .diffusion_small_host import host_ram_mib
         from .pinned_file_read import pinned_file_reader
+        from .video_minimax_h3_residency import _small_radeon_pc
 
         layers = list(target.language_model.layers)
         groups = [_offload_groups(layer) for layer in layers]
@@ -1476,8 +1530,9 @@ class _MappedLayerReadAhead:
         # This is the order the weights run in; norms are too small to be read ahead.
         hosts = [[host for g in row for host in g.cpu_param_dict.values()] for row in groups]
         sizes = None
+        rocm = _small_radeon_pc()
         if self._outgrows is None:
-            files = pinned_file_reader(host for row in hosts for host in row)
+            files = pinned_file_reader((host for row in hosts for host in row), rocm = rocm)
             available = host_ram_mib()[1]
             if files is None or available is None:
                 return
@@ -1488,7 +1543,9 @@ class _MappedLayerReadAhead:
             if not self._outgrows:
                 return
         # No pin budget is asked: the ring replaces the 128 MiB pin each large weight gets without it.
-        self.reader = read_ahead(self, [(host, True) for row in hosts for host in row], device)
+        self.reader = read_ahead(
+            self, [(host, True) for row in hosts for host in row], device, rocm = rocm
+        )
         for row in groups:
             for group in row:
                 group._unsloth_read_ahead = self.reader
@@ -1503,7 +1560,7 @@ class _MappedLayerReadAhead:
 
 
 def install_h3_te_read_ahead(text_encoder: Any, *, logger: Any = None) -> None:
-    """For a "stream_lazy" conditioner on Linux with an NVIDIA card, when mapped layers outgrow the page cache."""
+    """For a "stream_lazy" conditioner whose mapped layers outgrow the page cache. Linux: NVIDIA, or ``_small_radeon_pc``."""
     import os
 
     target = getattr(text_encoder, "model", None)
@@ -1847,7 +1904,7 @@ def _stop_h3_te_prefetch(target: Any) -> bool:
     return True
 
 
-def _mapped_page_release(mappings: list) -> Any:
+def _mapped_page_release(mappings: list, advice: int = _MADV_DONTNEED) -> Any:
     import bisect
     import ctypes
     import ctypes.util
@@ -1872,7 +1929,7 @@ def _mapped_page_release(mappings: list) -> Any:
                 return 0  # not wholly on a clean file mapping: never zap anonymous or COW pages
             lo = -(-ptr // page) * page
             hi = end // page * page
-            if hi > lo and madvise(lo, hi - lo, _MADV_DONTNEED) == 0:
+            if hi > lo and madvise(lo, hi - lo, advice) == 0:
                 return hi - lo
         except Exception:  # noqa: BLE001 -- accounting only
             pass
